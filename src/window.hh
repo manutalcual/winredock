@@ -88,7 +88,10 @@ namespace mcm {
 			  _timer (0),
 			  _changing_resolution (false),
 			  _repositioned (true),
-			  _powersetting (false)
+			  _powersetting (false),
+			  _unsettled_until (0),
+			  _need_restore (false),
+			  _restore_attempts (0)
 		{
 			logf ();
 			_class.lpszClassName = ClassName;
@@ -221,19 +224,16 @@ namespace mcm {
 				logp (sys::e_debug, "WM_CREATE message received.");
 				logp (sys::e_debug, "Capturing initial configuration.");
 				dev d;
-				std::string config_name = sys::itoa(d.width());
-				config_name += "_";
-				config_name += sys::itoa(d.height());
-				config_name += "_";
-				config_name += sys::itoa(d.monitors());
+				_last_key = d.key();
 				logp (sys::e_debug, "** Initial configuration name: '"
-					  << config_name << "'.");
-				_repos[config_name].get_windows ();
+					  << _last_key << "'.");
+				_repos[_last_key].get_windows ();
 				_last_screen = d;
 				logp (sys::e_debug, "--------------------------------");
 				_ready = true;
 
-				RegisterPowerSettingNotification (_hwnd,
+				// _hwnd isn't assigned yet while WM_CREATE is delivered
+				RegisterPowerSettingNotification (hwnd,
 												  &power,
 												  DEVICE_NOTIFY_WINDOW_HANDLE);
 
@@ -286,75 +286,15 @@ namespace mcm {
 				break;
 			case WM_DISPLAYCHANGE: {
 				logp (sys::e_debug, "WM_DISPLAYCHANGE message received.");
-				dev d;
-				std::string config_name = mcm::sys::itoa(d.width());
-				config_name += "_";
-				config_name += mcm::sys::itoa(d.height());
-				config_name += "_";
-				config_name += mcm::sys::itoa(d.monitors());
-				logp (sys::e_debug, "Current configuration: " << config_name);
+				// Windows and the applications are about to move and
+				// resize windows. Don't snapshot until things settle,
+				// then put windows back.
+				mark_unsettled (true);
 			}
 				break;
-			case WM_TIMER: {
-				logp (sys::e_debug, "Receive WM_TIMER event.");
-				logp (sys::e_debug, "Actual screen: ");
-				dev d;
-				d.print ();
-				logp (sys:::e_debug, "Last screen: ");
-				_last_screen.print ();
-				if (d != _last_screen) {
-					logp (sys::e_debug, "Changing resolution.");
-					std::string config_name = sys::itoa(d.width());
-					config_name += "_";
-					config_name += sys::itoa(d.height());
-					config_name += "_";
-					config_name += sys::itoa(d.monitors());
-					if (_repos.find(config_name) != _repos.end()) {
-						poshandler & repo = _repos[config_name];
-						nlogp (sys::e_debug, "Uniforming windows: '"
-							  << config_name << "'.");
-						/*
-						for (auto & r : _repos) {
-							if (r.first != config_name)
-								r.second.uniform_windows (repo);
-						}
-						*/
-						logp (sys::e_debug, "Repositioning windows: '"
-							  << config_name << "'.");
-						_repos[config_name].reposition ();
-					} else {
-						logp (sys::e_debug, "Getting new configuration: '"
-							  << config_name << "'.");
-						_repos[config_name].get_windows ();
-					}
-					_last_screen = d;
-					_screen_size = d;
-					logp (sys::e_debug, "Last screen set to: ");
-					_last_screen.print ();
-				} else if (d == _last_screen) {
-					std::string config_name = sys::itoa(d.width());
-					config_name += "_";
-					config_name += sys::itoa(d.height());
-					config_name += "_";
-					config_name += sys::itoa(d.monitors());
-					logp (sys::e_debug, "Getting configuration: '"
-						  << config_name << "'.");
-					_repos[config_name].get_windows ();
-					_last_screen = d;
-				} else if (d == _screen_size && _changing_resolution) {
-					std::string config_name = sys::itoa(d.width());
-					config_name += "_";
-					config_name += sys::itoa(d.height());
-					config_name += "_";
-					config_name += sys::itoa(d.monitors());
-					logp (sys::e_debug,
-						  "Getting configuration with spurious device notification: '"
-						  << config_name << "'.");
-					_repos[config_name].get_windows ();
-					_last_screen = d;
-				}
+			case WM_TIMER:
+				on_timer ();
 				return 0;
-			}
 				break;
 			case WM_DEVICECHANGE: {
 				logp (sys::e_debug, "WM_DEVICECHANGE received!!!!");
@@ -370,6 +310,8 @@ namespace mcm {
 				case DBT_DEVNODES_CHANGED: {
 					logp (sys::e_debug, "Changing resolution...");
 					_changing_resolution = true;
+					// A monitor may be (dis)appearing; hold snapshots.
+					mark_unsettled (false);
 					PDEV_BROADCAST_DEVICEINTERFACE b = (PDEV_BROADCAST_DEVICEINTERFACE) lParam;
 					if (b) {
 						logp (sys::e_debug, "Device param size: " << b->dbcc_size << ", "
@@ -403,8 +345,15 @@ namespace mcm {
 				case PBT_POWERSETTINGCHANGE: {
 					POWERBROADCAST_SETTING * p = (POWERBROADCAST_SETTING *)lParam;
 					logp (sys::e_debug, "Changing powesettings.");
+					// Displays turning off/on can make Windows rearrange
+					// windows even if the monitor set ends up the same.
+					mark_unsettled (true);
 					break;
 				}
+				case PBT_APMRESUMEAUTOMATIC:
+				case PBT_APMRESUMESUSPEND:
+					mark_unsettled (true);
+					break;
 				}
 			}
 				break;
@@ -503,6 +452,71 @@ namespace mcm {
 		bool _repositioned;
 		maprepohandlers_t _repos;
 		bool _powersetting;
+		// Identifies the display topology seen on the last timer tick.
+		std::string _last_key;
+		// While GetTickCount64() is below this, the display configuration
+		// is considered in flux: no snapshots are taken, no restores run.
+		ULONGLONG _unsettled_until;
+		bool _need_restore;
+		unsigned _restore_attempts;
+
+		// Wait this long after the last display/power event before
+		// trusting the window positions, and how many times a restore is
+		// verified and retried (one attempt per timer tick).
+		enum {
+			c_settle_ms = 3000,
+			c_max_restore_attempts = 8
+		};
+
+		void mark_unsettled (bool restore)
+		{
+			_unsettled_until = GetTickCount64() + c_settle_ms;
+			if (restore) {
+				_need_restore = true;
+				_restore_attempts = 0;
+			}
+		}
+
+		// Called once per second.
+		//
+		// - While the display configuration is changing, do nothing, so
+		//   the transient layout Windows produces is never saved.
+		// - Once it is stable, put windows back using the layout saved
+		//   for this exact topology, and re-check on the following ticks
+		//   because applications resize themselves after being moved
+		//   between monitors with different scaling.
+		// - Only when nothing is pending, snapshot the current layout.
+		void on_timer ()
+		{
+			dev d;
+			const std::string & key = d.key();
+			if (key != _last_key) {
+				logp (sys::e_debug, "Display topology changed: '" << key << "'.");
+				_last_key = key;
+				_last_screen = d;
+				_screen_size = d;
+				mark_unsettled (true);
+				return;
+			}
+			if (GetTickCount64() < _unsettled_until)
+				return;
+
+			if (_need_restore) {
+				maprepohandlers_t::iterator it = _repos.find(key);
+				if (it == _repos.end() || ! it->second.has_windows()) {
+					logp (sys::e_debug, "Getting new configuration: '" << key << "'.");
+					_repos[key].get_windows ();
+					_need_restore = false;
+					return;
+				}
+				logp (sys::e_debug, "Repositioning windows: '" << key << "'.");
+				size_t pending = it->second.reposition ();
+				if (pending == 0 || ++_restore_attempts >= c_max_restore_attempts)
+					_need_restore = false;
+				return;
+			}
+			_repos[key].get_windows ();
+		}
 
 		bool register_notification (GUID * guid)
 		{

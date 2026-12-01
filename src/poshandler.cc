@@ -72,29 +72,28 @@ BOOL CALLBACK Enum (HWND hwnd, LPARAM lParam)
 		win_t win;
         CHAR buf[260];
 
-		dev d;
-		std::string config_name = mcm::sys::itoa(d.width());
-		config_name += "_";
-		config_name += mcm::sys::itoa(d.height());
-		config_name += "_";
-		config_name += mcm::sys::itoa(d.monitors());
-		nlogp (sys::e_debug, "Current configuration: " << config_name);
-
 		win._hwnd = hwnd;
         GetWindowTextA(hwnd, buf, ARRAYSIZE(buf));
 		win._title = buf;
 		win._class_name = class_name;
 		mcm::poshandler::get_window_placement (hwnd, win._place);
+		GetWindowRect (hwnd, &win._rect);
 
-		HMONITOR hmon = MonitorFromRect(&win._place.rcNormalPosition, MONITOR_DEFAULTTONULL);
+		HMONITOR hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
 		MONITORINFO mi;
+		::memset (&mi, 0, sizeof(mi));
 		mi.cbSize = sizeof(MONITORINFO);
-		GetMonitorInfo(hmon, &mi);
+		if (GetMonitorInfo(hmon, &mi))
+			win._mon_rect = mi.rcMonitor;
 
-		win._off_screen = (win._place.rcNormalPosition.top > d._bottom
-						   || win._place.rcNormalPosition.bottom < d._top
-						   || win._place.rcNormalPosition.right < d._left
-						   || win._place.rcNormalPosition.left > d._right);
+		const int v_left = GetSystemMetrics(SM_XVIRTUALSCREEN);
+		const int v_top = GetSystemMetrics(SM_YVIRTUALSCREEN);
+		const int v_right = v_left + GetSystemMetrics(SM_CXVIRTUALSCREEN);
+		const int v_bottom = v_top + GetSystemMetrics(SM_CYVIRTUALSCREEN);
+		win._off_screen = (win._rect.top > v_bottom
+						   || win._rect.bottom < v_top
+						   || win._rect.right < v_left
+						   || win._rect.left > v_right);
 		logp (sys::e_debug, "Window monitor info: top "
 			  << mi.rcMonitor.top << ", left "
 			  << mi.rcMonitor.left << ", right "
@@ -109,10 +108,6 @@ BOOL CALLBACK Enum (HWND hwnd, LPARAM lParam)
 			  << (bool)(hmon == NULL) << ", calc offscreen: "
 			  << win._off_screen);
 
-		win_t::place_t place;
-		place._place = win._place;
-		place._hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTOPRIMARY);
-		win._places[config_name] = place;
 		windows[win._hwnd] = win;
 		//show_status (win._place.showCmd);
 		//show_position (&win._place.rcNormalPosition);
@@ -184,46 +179,104 @@ namespace mcm {
 		uniform_windows ();
 	}
 
-	void poshandler::reposition ()
+	static bool same_rect (const RECT & a, const RECT & b)
+	{
+		return a.left == b.left && a.top == b.top
+			&& a.right == b.right && a.bottom == b.bottom;
+	}
+
+	// Puts one window back where it was saved. Returns true when the
+	// window was not already in place (so a request was issued and the
+	// result should be verified later), false when it already matched.
+	//
+	// All requests are asynchronous and never hide, show or activate
+	// the window: hiding/showing re-creates the taskbar button (which
+	// scrambles the taskbar order) and changes z-order and focus.
+	static bool place_window (win_t & w)
+	{
+		HWND hwnd = w._hwnd;
+		WINDOWPLACEMENT cur;
+		::memset (&cur, 0, sizeof(cur));
+		cur.length = sizeof(cur);
+		if (! GetWindowPlacement(hwnd, &cur))
+			return false;
+
+		if (w._place.showCmd == SW_SHOWMAXIMIZED) {
+			MONITORINFO mi;
+			::memset (&mi, 0, sizeof(mi));
+			mi.cbSize = sizeof(mi);
+			HMONITOR hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+			if (cur.showCmd == SW_SHOWMAXIMIZED
+				&& GetMonitorInfo(hmon, &mi)
+				&& same_rect(mi.rcMonitor, w._mon_rect))
+			{
+				return false;
+			}
+			WINDOWPLACEMENT wp = w._place;
+			wp.length = sizeof(wp);
+			wp.flags |= WPF_ASYNCWINDOWPLACEMENT;
+			if (cur.showCmd == SW_SHOWMAXIMIZED) {
+				// Maximized on the wrong monitor: restore, then maximize
+				// again on the monitor that holds the saved rectangle.
+				WINDOWPLACEMENT restore = wp;
+				restore.showCmd = SW_SHOWNOACTIVATE;
+				SetWindowPlacement (hwnd, &restore);
+			}
+			SetWindowPlacement (hwnd, &wp);
+			return true;
+		}
+
+		if (w._place.showCmd == SW_SHOWMINIMIZED) {
+			if (cur.showCmd == SW_SHOWMINIMIZED)
+				return false;
+			WINDOWPLACEMENT wp = w._place;
+			wp.length = sizeof(wp);
+			wp.flags |= WPF_ASYNCWINDOWPLACEMENT;
+			SetWindowPlacement (hwnd, &wp);
+			return true;
+		}
+
+		// Normal window. Use the real rectangle rather than
+		// rcNormalPosition so snapped windows keep their snapped size.
+		RECT now;
+		::memset (&now, 0, sizeof(now));
+		GetWindowRect (hwnd, &now);
+		if (cur.showCmd == SW_SHOWNORMAL && same_rect(now, w._rect))
+			return false;
+
+		if (cur.showCmd != SW_SHOWNORMAL) {
+			WINDOWPLACEMENT wp = w._place;
+			wp.length = sizeof(wp);
+			wp.showCmd = SW_SHOWNOACTIVATE;
+			wp.flags |= WPF_ASYNCWINDOWPLACEMENT;
+			SetWindowPlacement (hwnd, &wp);
+		}
+		SetWindowPos (hwnd, NULL,
+					  w._rect.left, w._rect.top,
+					  w._rect.right - w._rect.left,
+					  w._rect.bottom - w._rect.top,
+					  SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
+		return true;
+	}
+
+	size_t poshandler::reposition ()
 	{
 		logf ();
 		if (_clearing) {
-			size_t clearing_count = 0;
-			while (_clearing and ++clearing_count < 1000)
-				;
-			if (clearing_count > 999) {
-				logp (sys::e_debug,
-					  "Clearing has reached 1000 (so reposition wait has to be forced.");
-			}
+			logp (sys::e_debug, "Clearing in progress, nothing to reposition.");
+			return 0;
 		}
 		logp (sys::e_debug, "Repositioning.");
-		mapwin_t::iterator begin = _windows.begin();
-		mapwin_t::iterator end = _windows.end();
-		for (; begin != end; ++begin) {
-			logp (sys::e_debug, "Setting placement for '"
-				  << begin->second._class_name << "': "
-				  << ", top " << begin->second._place.rcNormalPosition.top
-				  << ", left " << begin->second._place.rcNormalPosition.left
-				  << ", right " << begin->second._place.rcNormalPosition.right
-				  << ", bottom " << begin->second._place.rcNormalPosition.bottom);
-			if (begin->second._place.showCmd == SW_MAXIMIZE) {
-				WINDOWPLACEMENT wp = begin->second._place;
-				wp.showCmd = SW_RESTORE;
-				wp.flags = WPF_ASYNCWINDOWPLACEMENT;
-				SetWindowPlacement (begin->second._hwnd, &wp);
-				//ShowWindow (begin->second._hwnd, SW_RESTORE);
-				ShowWindow (begin->second._hwnd, SW_HIDE);
-				ShowWindow (begin->second._hwnd, SW_SHOW);
-			}
-			if (! SetWindowPlacement(begin->second._hwnd, &begin->second._place)) {
-				logp (sys::e_debug, "Can't set window placement for last window.");
-				win_error error ("Can't reposition window.");
-			} else {
-				ShowWindow (begin->second._hwnd, SW_HIDE);
-				//ShowWindow (begin->second._hwnd, SW_RESTORE);
-				ShowWindow (begin->second._hwnd, SW_SHOW);
+		size_t pending = 0;
+		for (auto & item : _windows) {
+			if (! IsWindow(item.second._hwnd))
+				continue;
+			if (place_window(item.second)) {
+				logp (sys::e_debug, "Moved '" << item.second._class_name << "'.");
+				++pending;
 			}
 		}
+		return pending;
 	}
 
 	bool poshandler::window_exist (HWND & hwnd)

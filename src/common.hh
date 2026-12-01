@@ -86,6 +86,11 @@ public:
 	HWND _hwnd;
 	HDC _hdc;
 	WINDOWPLACEMENT _place;
+	// Actual window rectangle (differs from _place.rcNormalPosition for
+	// snapped windows) and the rectangle of the monitor it was on, both
+	// in physical pixels.
+	RECT _rect;
+	RECT _mon_rect;
 	places_t _places;
 	bool _deserialized;
 	std::string _title;
@@ -95,13 +100,19 @@ public:
 
 	win_t ()
 		: _hwnd{},
+		  _hdc{},
+		  _place{},
+		  _rect{},
+		  _mon_rect{},
 		  _deserialized{},
 		  _erase{},
 		  _off_screen{}
 	{}
 	~win_t ()
 	{
-		ReleaseDC(_hwnd, _hdc);
+		// _hdc is never acquired, so only release it when set.
+		if (_hdc)
+			ReleaseDC(_hwnd, _hdc);
 	}
 };
 typedef std::map<HWND, win_t> mapwin_t;
