@@ -185,9 +185,26 @@ namespace mcm {
 			&& a.right == b.right && a.bottom == b.bottom;
 	}
 
+	// Rectangle a window should have in the normal (restored) state.
+	// _rect is the real rectangle only for windows that were in the normal
+	// state when saved (snapped windows differ from rcNormalPosition). For
+	// minimized or maximized windows it is meaningless (a minimized
+	// window's rectangle is off screen), so use the placement instead.
+	static RECT saved_normal_rect (const win_t & w)
+	{
+		if (w._place.showCmd == SW_SHOWNORMAL)
+			return w._rect;
+		return w._place.rcNormalPosition;
+	}
+
 	// Puts one window back where it was saved. Returns true when the
 	// window was not already in place (so a request was issued and the
 	// result should be verified later), false when it already matched.
+	//
+	// The window's current minimized/normal state is never changed: the
+	// saved layout can be older than the user's last action, and
+	// un-minimizing (or minimizing) windows is not our call. A minimized
+	// window only gets its restore rectangle updated.
 	//
 	// All requests are asynchronous and never hide, show or activate
 	// the window: hiding/showing re-creates the taskbar button (which
@@ -200,6 +217,20 @@ namespace mcm {
 		cur.length = sizeof(cur);
 		if (! GetWindowPlacement(hwnd, &cur))
 			return false;
+
+		const RECT target = saved_normal_rect(w);
+
+		if (cur.showCmd == SW_SHOWMINIMIZED) {
+			// Stay minimized; just fix the rectangle it will restore to.
+			if (same_rect(cur.rcNormalPosition, target))
+				return false;
+			WINDOWPLACEMENT wp = cur;
+			wp.rcNormalPosition = target;
+			wp.showCmd = SW_SHOWMINNOACTIVE;
+			wp.flags |= WPF_ASYNCWINDOWPLACEMENT;
+			SetWindowPlacement (hwnd, &wp);
+			return true;
+		}
 
 		if (w._place.showCmd == SW_SHOWMAXIMIZED) {
 			MONITORINFO mi;
@@ -226,22 +257,21 @@ namespace mcm {
 			return true;
 		}
 
-		if (w._place.showCmd == SW_SHOWMINIMIZED) {
-			if (cur.showCmd == SW_SHOWMINIMIZED)
-				return false;
-			WINDOWPLACEMENT wp = w._place;
-			wp.length = sizeof(wp);
-			wp.flags |= WPF_ASYNCWINDOWPLACEMENT;
-			SetWindowPlacement (hwnd, &wp);
-			return true;
+		// The window was normal or minimized when saved and is not
+		// minimized now. A maximized window the user maximized since is
+		// left alone when the saved state was minimized.
+		if (cur.showCmd == SW_SHOWMAXIMIZED
+			&& w._place.showCmd == SW_SHOWMINIMIZED)
+		{
+			return false;
 		}
 
-		// Normal window. Use the real rectangle rather than
-		// rcNormalPosition so snapped windows keep their snapped size.
+		// Use the real rectangle rather than rcNormalPosition so snapped
+		// windows keep their snapped size.
 		RECT now;
 		::memset (&now, 0, sizeof(now));
 		GetWindowRect (hwnd, &now);
-		if (cur.showCmd == SW_SHOWNORMAL && same_rect(now, w._rect))
+		if (cur.showCmd == SW_SHOWNORMAL && same_rect(now, target))
 			return false;
 
 		if (cur.showCmd != SW_SHOWNORMAL) {
@@ -252,9 +282,9 @@ namespace mcm {
 			SetWindowPlacement (hwnd, &wp);
 		}
 		SetWindowPos (hwnd, NULL,
-					  w._rect.left, w._rect.top,
-					  w._rect.right - w._rect.left,
-					  w._rect.bottom - w._rect.top,
+					  target.left, target.top,
+					  target.right - target.left,
+					  target.bottom - target.top,
 					  SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
 		return true;
 	}
