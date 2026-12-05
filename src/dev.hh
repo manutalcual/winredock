@@ -23,14 +23,37 @@
 #ifndef dev_hh
 #define dev_hh
 #include "common.hh"
+#include <vector>
+#include <algorithm>
 
-bool get_enum_monitors (HMONITOR mon, HDC hdc, LPRECT rect, LPARAM data);
+BOOL CALLBACK get_enum_monitors (HMONITOR mon, HDC hdc, LPRECT rect, LPARAM data);
+
+// Make the process per-monitor DPI aware (v2 when available). Must be
+// called before any window is created. Without this Windows virtualizes
+// every coordinate this process reads or writes, so saved window
+// rectangles can't be restored reliably when monitors use different
+// scale factors.
+void enable_dpi_awareness ();
+
+// Effective DPI of a monitor (96 when it can't be determined).
+UINT get_monitor_dpi (HMONITOR mon);
 
 class dev
 {
 public:
+	struct monitor_t
+	{
+		RECT _rect;
+		UINT _dpi;
+		bool _primary;
+	};
+
 	dev ()
 		: _monitors (0),
+		  _top (0),
+		  _left (0),
+		  _width (0),
+		  _height (0),
 		  _right (0),
 		  _bottom (0)
 	{
@@ -38,56 +61,39 @@ public:
 	}
 	void read ()
 	{
-		RECT desktop;
-		//_monitors = GetSystemMetrics(SM_CMONITORS);
-		// Get a handle to the desktop window
-		const HWND hDesktop = GetDesktopWindow();
-		// Get the size of screen to the variable desktop
-		GetWindowRect (hDesktop, &desktop);
-		// The top left corner will have coordinates (0,0)
-		// and the bottom right corner will have coordinates
-		// (horizontal, vertical)
-		_top = GetSystemMetrics(SM_XVIRTUALSCREEN); //desktop.top;
-		_left = GetSystemMetrics(SM_YVIRTUALSCREEN); //desktop.left;
-		_top = GetSystemMetrics(SM_CXMAXTRACK);
-		_left = GetSystemMetrics(SM_CYMAXTRACK);
-		_right = desktop.right;
-		_bottom = desktop.bottom;
-		// SM_CYVIRTUALSCREEN
-		// SM_CXVIRTUALSCREEN
+		_left = GetSystemMetrics(SM_XVIRTUALSCREEN);
+		_top = GetSystemMetrics(SM_YVIRTUALSCREEN);
 		_width = GetSystemMetrics(SM_CXVIRTUALSCREEN);
 		_height = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+		_right = _left + _width;
+		_bottom = _top + _height;
 		_monitors = 0;
-#if 0
-		logp (sys::e_debug, "Enumerating display devices");
-		DWORD           DispNum = 0;
-		DISPLAY_DEVICE  DisplayDevice;
-
-		DisplayDevice.cb = sizeof(DISPLAY_DEVICE);
-		while (EnumDisplayDevicesA(NULL, DispNum, &DisplayDevice, 0)) {
-			++DispNum;
-			logp (sys::e_debug, "Display name: '" << DisplayDevice.DeviceName << "' "
-				  << DispNum);
-		}
-#endif
+		_list.clear ();
 		enum_monitors ();
-		nlogp (sys::e_debug, "Metrics [read]: width: " << _width
-			  << ", height: " << _height
-			  << ", top: " << _top
-			  << ", left: " << _left
-			  << ", right: " << _right
-			  << ", bottom: " << _bottom
-			  << ", monitors: " << _monitors);
+		std::sort (_list.begin(), _list.end(),
+				   [] (const monitor_t & a, const monitor_t & b) {
+					   if (a._rect.left != b._rect.left)
+						   return a._rect.left < b._rect.left;
+					   return a._rect.top < b._rect.top;
+				   });
+		// The key identifies the whole display topology: every monitor's
+		// position, size, scale and whether it is the primary one.
+		_key.clear ();
+		for (const monitor_t & m : _list) {
+			if (! _key.empty())
+				_key += ";";
+			_key += mcm::sys::itoa(m._rect.left) + ",";
+			_key += mcm::sys::itoa(m._rect.top) + ",";
+			_key += mcm::sys::itoa(m._rect.right) + ",";
+			_key += mcm::sys::itoa(m._rect.bottom) + "@";
+			_key += mcm::sys::itoa((int)m._dpi);
+			if (m._primary)
+				_key += "*";
+		}
 	}
 	void print ()
 	{
-		logp (sys::e_debug, "Metrics [print]: width: " << _width
-			  << ", height: " << _height
-			  << ", top: " << _top
-			  << ", left: " << _left
-			  << ", right: " << _right
-			  << ", bottom: " << _bottom
-			  << ", monitors: " << _monitors);
+		logp (sys::e_debug, "Metrics [print]: key: " << _key);
 	}
 	size_t width ()
 	{
@@ -101,86 +107,40 @@ public:
 	{
 		return _monitors;
 	}
-	void operator = (const dev & d)
+	const std::string & key () const
 	{
-		_monitors = d._monitors;
-		_width = d._width;
-		_height = d._height;
-		_right = d._right;
-		_bottom = d._bottom;
+		return _key;
 	}
-	bool operator == (const dev & d)
+	bool operator == (const dev & d) const
 	{
-		return _monitors == d._monitors;
+		return _key == d._key;
 	}
-	bool operator != (const dev & d)
+	bool operator != (const dev & d) const
 	{
-		return _monitors != d._monitors;
-	}
- 	bool operator < (const dev & d)
-	{
-		return _monitors < d._monitors;
-	}
- 	bool operator <= (const dev & d)
-	{
-		return _monitors <= d._monitors;
-	}
- 	bool operator > (const dev & d)
-	{
-		return _monitors > d._monitors and (_width > d._width or _height > d._height);
-	}
- 	bool operator >= (const dev & d)
-	{
-		return _monitors >= d._monitors;
+		return _key != d._key;
 	}
 	void enum_monitors ()
 	{
 		EnumDisplayMonitors(
 			NULL,
 			NULL,
-			(MONITORENUMPROC)get_enum_monitors,
+			get_enum_monitors,
 			(LPARAM) this
 			);
 	}
-	void add_monitor_count ()
+	void add_monitor (HMONITOR hmon)
 	{
-		++_monitors;
-	}
-	void update_monitors (HMONITOR hmon)
-	{
-		nlogf ();
 		MONITORINFO mi;
+		ZeroMemory (&mi, sizeof(mi));
 		mi.cbSize = sizeof(MONITORINFO);
-		GetMonitorInfo(hmon, &mi);
-
-		if (mi.rcMonitor.top != _top or
-			mi.rcMonitor.left != _left or
-			mi.rcMonitor.right != _right or
-			mi.rcMonitor.bottom != _bottom)
-		{
-			nlogp (sys::e_debug, "Monitor data has changed: ");
-			nlogp (sys::e_debug, "  previous data: "
-				  << _top << ", "
-				  << _left << ", "
-				  << _right << ", "
-				  << _bottom);
-
-			nlogp (sys::e_debug, "  actual data: "
-				  << mi.rcMonitor.top << ", "
-				  << mi.rcMonitor.left << ", "
-				  << mi.rcMonitor.right << ", "
-				  << mi.rcMonitor.bottom);
-			nlogp (sys::e_debug, "  monitor data is going to be updated");
-		}
-
-		if (mi.rcWork.left < _left)
-			_left = mi.rcMonitor.left;
-		if (mi.rcWork.top < _top)
-			_top = mi.rcMonitor.top;
-		if (mi.rcWork.right > _right)
-			_right = mi.rcMonitor.right;
-		if (mi.rcWork.bottom > _bottom)
-			_bottom = mi.rcMonitor.bottom;
+		if (! GetMonitorInfo(hmon, &mi))
+			return;
+		monitor_t m;
+		m._rect = mi.rcMonitor;
+		m._dpi = get_monitor_dpi (hmon);
+		m._primary = (mi.dwFlags & MONITORINFOF_PRIMARY) != 0;
+		_list.push_back (m);
+		++_monitors;
 	}
 //private:
 	int _monitors;
@@ -190,7 +150,8 @@ public:
 	int _height;
 	int _right;
 	int _bottom;
-
+	std::vector<monitor_t> _list;
+	std::string _key;
 };
 
 

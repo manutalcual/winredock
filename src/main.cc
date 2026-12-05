@@ -38,6 +38,8 @@ std::string file_name{"window_list.json"};
 
 int WINAPI WinMain (HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR args, int iCmdShow )
 {
+	// Must run before any window is created or any coordinate is read.
+	enable_dpi_awareness ();
 	logf ();
 	logp (sys::e_debu, "Creating window with class name: " << c_class_name);
 

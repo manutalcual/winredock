@@ -44,7 +44,10 @@ namespace mcm {
 		};
 	public:
 		poshandler ();
-		void reposition ();
+		// Moves windows back to their saved placement. Returns how many
+		// windows were not where they should be (0 means all restored).
+		size_t reposition ();
+		bool has_windows () const { return !_windows.empty(); }
 		void get_windows ();
 		void save_configuration (std::string file_name);
 		void load_configuration (std::string file_name);
